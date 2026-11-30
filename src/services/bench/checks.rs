@@ -4,6 +4,7 @@ use futures_util::future::join_all;
 use serde_json::{Value, json};
 
 use super::limits::Limits;
+use super::retry::{self, RequestFailure};
 use super::{BenchRecord, BenchStatus, BenchSuite};
 use crate::services::launch::hub_endpoint::HubEndpoint;
 
@@ -17,7 +18,14 @@ pub async fn run(
     limits: Limits,
 ) -> Vec<BenchRecord> {
     vec![
-        run_tool_call(client, endpoint, model, limits.request_timeout).await,
+        run_tool_call(
+            client,
+            endpoint,
+            model,
+            limits.request_timeout,
+            limits.retry_backoff,
+        )
+        .await,
         run_concurrency(client, endpoint, model, limits).await,
     ]
 }
@@ -27,6 +35,7 @@ async fn run_tool_call(
     endpoint: &HubEndpoint,
     model: &str,
     timeout: Duration,
+    retry_backoff: Duration,
 ) -> BenchRecord {
     let started_at = timestamp_now();
     let started = Instant::now();
@@ -52,7 +61,7 @@ async fn run_tool_call(
         "tool_choice": {"type": "function", "function": {"name": TOOL_NAME}}
     });
 
-    match send_request(client, endpoint, body, timeout).await {
+    match send_request(client, endpoint, body, timeout, retry_backoff).await {
         Ok(payload) => {
             tool_call_record(model, started_at, started.elapsed().as_secs_f64(), &payload)
         }
@@ -81,6 +90,7 @@ async fn run_concurrency(
                 "max_tokens": 4
             }),
             limits.request_timeout,
+            limits.retry_backoff,
         )
     });
     let outcomes = join_all(requests).await;
@@ -121,23 +131,30 @@ async fn send_request(
     endpoint: &HubEndpoint,
     body: Value,
     timeout: Duration,
-) -> Result<Value, RequestError> {
-    let request = client
-        .post(format!("{}/v1/chat/completions", endpoint.url()))
-        .bearer_auth(endpoint.api_key())
-        .json(&body)
-        .send();
-    let response = tokio::time::timeout(timeout, request)
-        .await
-        .map_err(|_| RequestError::Timeout)?
-        .map_err(|error| RequestError::Transport(error.to_string()))?
-        .error_for_status()
-        .map_err(|error| RequestError::Http(error.to_string()))?;
+    retry_backoff: Duration,
+) -> Result<Value, RequestFailure> {
+    retry::send(
+        || async {
+            let request = client
+                .post(format!("{}/v1/chat/completions", endpoint.url()))
+                .bearer_auth(endpoint.api_key())
+                .json(&body)
+                .send();
+            let response = tokio::time::timeout(timeout, request)
+                .await
+                .map_err(|_| RequestFailure::Timeout)?
+                .map_err(|error| RequestFailure::from_reqwest(&error))?
+                .error_for_status()
+                .map_err(|error| RequestFailure::from_reqwest(&error))?;
 
-    response
-        .json()
-        .await
-        .map_err(|error| RequestError::Body(error.to_string()))
+            response
+                .json()
+                .await
+                .map_err(|error| RequestFailure::Body(error.to_string()))
+        },
+        retry_backoff,
+    )
+    .await
 }
 
 fn tool_call_record(model: &str, started_at: String, wall_s: f64, payload: &Value) -> BenchRecord {
@@ -183,7 +200,7 @@ fn error_record(
     case: &str,
     started_at: String,
     elapsed: Duration,
-    error: &RequestError,
+    error: &RequestFailure,
 ) -> BenchRecord {
     BenchRecord {
         schema: 1,
@@ -233,31 +250,6 @@ fn civil_date(days_since_epoch: u64) -> (i64, u64, u64) {
     (adjusted_year, month, day)
 }
 
-#[derive(Debug)]
-enum RequestError {
-    Timeout,
-    Transport(String),
-    Http(String),
-    Body(String),
-}
-
-impl RequestError {
-    const fn is_timeout(&self) -> bool {
-        matches!(self, Self::Timeout)
-    }
-}
-
-impl std::fmt::Display for RequestError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Timeout => formatter.write_str("request timed out"),
-            Self::Transport(error) => write!(formatter, "request failed: {error}"),
-            Self::Http(error) => write!(formatter, "request returned an error: {error}"),
-            Self::Body(error) => write!(formatter, "response body could not be read: {error}"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -278,12 +270,25 @@ mod tests {
     use crate::services::bench::{BenchStatus, BenchSuite};
     use crate::services::launch::hub_endpoint::HubEndpoint;
 
-    #[derive(Clone, Default)]
+    #[derive(Clone)]
     struct StubState {
         requests: Arc<AtomicUsize>,
         delay: Duration,
         tool_call: bool,
         fail_every: Option<usize>,
+        failure_status: axum::http::StatusCode,
+    }
+
+    impl Default for StubState {
+        fn default() -> Self {
+            Self {
+                requests: Arc::new(AtomicUsize::new(0)),
+                delay: Duration::ZERO,
+                tool_call: false,
+                fail_every: None,
+                failure_status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            }
+        }
     }
 
     async fn completions(
@@ -300,7 +305,7 @@ mod tests {
             .fail_every
             .is_some_and(|every| (request + 1) % every == 0)
         {
-            return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            return state.failure_status.into_response();
         }
         if state.tool_call && body.get("tools").is_some() {
             return Json(json!({
@@ -339,6 +344,7 @@ mod tests {
             request_timeout: Duration::from_secs(1),
             harness_timeout: Duration::from_secs(1),
             concurrency: 4,
+            retry_backoff: Duration::ZERO,
         }
     }
 
@@ -413,6 +419,7 @@ mod tests {
         let state = StubState {
             tool_call: true,
             fail_every: Some(3),
+            failure_status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             ..StubState::default()
         };
         let (url, task) = stub(state).await;
@@ -442,6 +449,7 @@ mod tests {
             request_timeout: Duration::from_millis(5),
             harness_timeout: Duration::from_secs(1),
             concurrency: 1,
+            retry_backoff: Duration::ZERO,
         };
 
         let records = run(

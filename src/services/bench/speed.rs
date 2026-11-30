@@ -1,9 +1,11 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use super::limits::Limits;
+use super::retry::{self, RequestFailure};
 use super::{BenchRecord, BenchStatus, BenchSuite};
 use crate::services::launch::hub_endpoint::HubEndpoint;
 use crate::services::sse::{SseFrames, parse_data_frame};
@@ -15,21 +17,18 @@ const OUTPUT_TOKENS: usize = 128;
 pub async fn run(model: &str, endpoint: &HubEndpoint, limits: Limits) -> Vec<BenchRecord> {
     let mut records = Vec::new();
     let mut ten_k = None;
-    let mut ten_k_nonce = None;
+    let run_nonce = nonce();
 
     for prompt_tokens in SIZES {
-        let request_nonce = nonce();
-        if prompt_tokens == 10_000 {
-            ten_k_nonce = Some(request_nonce);
-        }
         let started = Instant::now();
         let started_at = timestamp();
         match request(
             model,
             endpoint,
             prompt_tokens,
-            request_nonce,
+            run_nonce,
             limits.request_timeout,
+            limits.retry_backoff,
         )
         .await
         {
@@ -61,8 +60,9 @@ pub async fn run(model: &str, endpoint: &HubEndpoint, limits: Limits) -> Vec<Ben
         model,
         endpoint,
         10_000,
-        ten_k_nonce.unwrap_or_else(nonce),
+        run_nonce,
         limits.request_timeout,
+        limits.retry_backoff,
     )
     .await
     .map(|repeat| cache_metrics(ten_k.as_ref(), &repeat));
@@ -98,65 +98,73 @@ async fn request(
     prompt_tokens: usize,
     request_nonce: u128,
     timeout: Duration,
-) -> Result<Sample, RequestError> {
-    let started = Instant::now();
-    let response = crate::services::http_client::builder()
-        .build()
-        .map_err(|error| RequestError::Error(error.to_string()))?
-        .post(format!("{}/chat/completions", endpoint.v1_url()))
-        .bearer_auth(endpoint.api_key())
-        .timeout(timeout)
-        .json(&json!({
-            "model": model,
-            "messages": [{"role": "user", "content": prompt(request_nonce, prompt_tokens)}],
-            "stream": true,
-            "stream_options": {"include_usage": true},
-            "max_tokens": OUTPUT_TOKENS,
-        }))
-        .send()
-        .await
-        .map_err(|error| RequestError::from_reqwest(&error))?
-        .error_for_status()
-        .map_err(|error| RequestError::from_reqwest(&error))?;
+    retry_backoff: Duration,
+) -> Result<Sample, RequestFailure> {
+    let body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt(request_nonce, prompt_tokens)}],
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "max_tokens": OUTPUT_TOKENS,
+    });
+    retry::send(
+        || async {
+            let started = Instant::now();
+            let response = crate::services::http_client::builder()
+                .build()
+                .map_err(|error| RequestFailure::Body(error.to_string()))?
+                .post(format!("{}/chat/completions", endpoint.v1_url()))
+                .bearer_auth(endpoint.api_key())
+                .timeout(timeout)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|error| RequestFailure::from_reqwest(&error))?
+                .error_for_status()
+                .map_err(|error| RequestFailure::from_reqwest(&error))?;
 
-    let mut frames = SseFrames::new();
-    let mut stream = response.bytes_stream();
-    let mut first_token = None;
-    let mut output_events = 0;
-    let mut usage = Value::Null;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| RequestError::from_reqwest(&error))?;
-        for frame in frames.push(&chunk) {
-            let Some(data) = parse_data_frame(&frame) else {
-                continue;
-            };
-            if data == "[DONE]" {
-                continue;
+            let mut frames = SseFrames::new();
+            let mut stream = response.bytes_stream();
+            let mut first_token = None;
+            let mut output_events = 0;
+            let mut usage = Value::Null;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|error| RequestFailure::from_reqwest(&error))?;
+                for frame in frames.push(&chunk) {
+                    let Some(data) = parse_data_frame(&frame) else {
+                        continue;
+                    };
+                    if data == "[DONE]" {
+                        continue;
+                    }
+                    let event: Value = serde_json::from_str(&data)
+                        .map_err(|error| RequestFailure::Body(error.to_string()))?;
+                    if event["choices"][0]["delta"]["content"].is_string() {
+                        first_token.get_or_insert_with(|| started.elapsed());
+                        output_events += 1;
+                    }
+                    if !event["usage"].is_null() {
+                        usage = event["usage"].clone();
+                    }
+                }
             }
-            let event: Value = serde_json::from_str(&data)
-                .map_err(|error| RequestError::Error(error.to_string()))?;
-            if event["choices"][0]["delta"]["content"].is_string() {
-                first_token.get_or_insert_with(|| started.elapsed());
-                output_events += 1;
-            }
-            if !event["usage"].is_null() {
-                usage = event["usage"].clone();
-            }
-        }
-    }
 
-    let elapsed = started.elapsed();
-    let first_token = first_token.unwrap_or(elapsed);
-    Ok(Sample {
-        first_token,
-        elapsed,
-        prompt_tokens: count(&usage, "prompt_tokens"),
-        completion_tokens: count(&usage, "completion_tokens"),
-        cached_tokens: usage
-            .pointer("/prompt_tokens_details/cached_tokens")
-            .and_then(Value::as_u64),
-        output_events,
-    })
+            let elapsed = started.elapsed();
+            let first_token = first_token.unwrap_or(elapsed);
+            Ok(Sample {
+                first_token,
+                elapsed,
+                prompt_tokens: count(&usage, "prompt_tokens"),
+                completion_tokens: count(&usage, "completion_tokens"),
+                cached_tokens: usage
+                    .pointer("/prompt_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64),
+                output_events,
+            })
+        },
+        retry_backoff,
+    )
+    .await
 }
 
 fn count(value: &Value, field: &str) -> u64 {
@@ -171,10 +179,21 @@ fn prompt(request_nonce: u128, tokens: usize) -> String {
 }
 
 fn nonce() -> u128 {
-    SystemTime::now()
+    static LAST_NONCE: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos()
+        .as_nanos();
+    let now = u64::try_from(now).unwrap_or(u64::MAX);
+    let mut previous = LAST_NONCE.load(Ordering::Relaxed);
+    loop {
+        let next = previous.max(now).saturating_add(1);
+        match LAST_NONCE.compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => return u128::from(next),
+            Err(current) => previous = current,
+        }
+    }
 }
 
 #[allow(
@@ -268,9 +287,9 @@ fn error_record(
     case: &str,
     started_at: String,
     wall_s: Duration,
-    error: &RequestError,
+    error: &RequestFailure,
 ) -> BenchRecord {
-    let status = if matches!(error, RequestError::Timeout) {
+    let status = if error.is_timeout() {
         BenchStatus::Timeout
     } else {
         BenchStatus::Error
@@ -330,31 +349,6 @@ fn civil_date(days_since_epoch: i64) -> (i64, u32, u32) {
         u32::try_from(month).unwrap_or(1),
         u32::try_from(day).unwrap_or(1),
     )
-}
-
-#[derive(Debug)]
-enum RequestError {
-    Timeout,
-    Error(String),
-}
-
-impl RequestError {
-    fn from_reqwest(error: &reqwest::Error) -> Self {
-        if error.is_timeout() {
-            Self::Timeout
-        } else {
-            Self::Error(error.to_string())
-        }
-    }
-}
-
-impl std::fmt::Display for RequestError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Timeout => formatter.write_str("request timed out"),
-            Self::Error(message) => formatter.write_str(message),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -468,6 +462,18 @@ mod tests {
     }
 
     #[test]
+    fn speed_prompts_are_unique_between_runs_but_repeat_for_cache_probe() {
+        let first_run = super::nonce();
+        let second_run = super::nonce();
+        let cold = super::prompt(first_run, 10_000);
+        let cache_probe = super::prompt(first_run, 10_000);
+        let next_run = super::prompt(second_run, 10_000);
+
+        assert_eq!(cold, cache_probe);
+        assert_ne!(cold, next_run);
+    }
+
+    #[test]
     fn speed_metrics_use_prompt_and_completion_tokens() {
         let sample = Sample {
             first_token: Duration::from_secs(2),
@@ -558,9 +564,10 @@ mod tests {
 
     #[tokio::test]
     async fn request_timeout_becomes_a_timeout_record() {
-        let url = stub_with_delay(|_| vec![], Duration::from_secs(2)).await;
+        let url = stub_with_delay(|_| vec![], Duration::from_millis(300)).await;
         let limits = Limits {
-            request_timeout: Duration::from_millis(50),
+            request_timeout: Duration::from_millis(20),
+            retry_backoff: Duration::ZERO,
             ..Limits::default()
         };
 
