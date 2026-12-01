@@ -1,0 +1,36 @@
+name: release-retry
+
+# Scheduler: every 30 minutes, re-runs the failed jobs of the latest master release run when it
+# failed or was cancelled (a job timeout counts as cancelled). It stops after 3 attempts per run.
+# A newer run replaces an older one, so only the latest run is checked.
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Re-run the latest failed release run
+        run: |
+          read -r id conclusion attempt < <(gh run list --workflow release.yml --branch master --limit 1 \
+            --json databaseId,conclusion,attempt --jq '.[] | "\(.databaseId) \(.conclusion) \(.attempt)"')
+          echo "latest release run $id: conclusion=${conclusion:-running} attempt=$attempt"
+          case "$conclusion" in
+            failure|cancelled)
+              if [ "$attempt" -lt 3 ]; then
+                gh run rerun "$id" --failed
+                echo "re-run started"
+              else
+                echo "3 attempts used, giving up"
+              fi ;;
+            *) echo "nothing to retry" ;;
+          esac
