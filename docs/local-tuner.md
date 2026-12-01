@@ -160,6 +160,13 @@ needs another run. Final verdicts are `pass`, `too_slow`, `no_fit`, `bad_config`
 `missing`. The `stage`, `reason`, `fix_hint` and `metrics` fields explain the result and the timing
 measurements. The gate does not update the registry or restart a serving model.
 
+Speed without correct output is not a pass: the 1k smoke response must answer `17 × 23` with `391`.
+A timeout remains `too_slow` and never becomes `no_fit`; every 1k, 10k and 20k request must finish inside its stage limit.
+The tuner recommends a correctness-passing `llama` result by default and uses `mistralrs` only when it is the passing gate.
+A confident 20k prefill estimate over the 120-second budget warns that the model does not fit agent use.
+An incorrect-output gate blocks context-size changes and automatic approval; context changes address latency or capacity evidence only.
+The benchmark keep-list honors `recommended: false`, retains its `excluded_reason`, and keeps legacy rows without `recommended`.
+
 ## Rules
 
 The rules run after each probe pass and write to the Notifications page with the source

@@ -251,46 +251,31 @@ fn engine_switch(input: &RuleInput) -> Option<Notification> {
         NotificationSeverity::Info,
         "Gate recommends another engine",
         format!(
-            "Both engines pass for {}, and {recommendation} is recommended. Use PUT /api/local/models/{}/{}/engine to switch from {}.",
+            "The correct gate pass for {} means recommend {recommendation}. Use PUT /api/local/models/{}/{}/engine to switch from {}.",
             input.model, input.profile, input.model, input.configured_engine
         ),
     ))
 }
 
 fn recommendation(records: &HashMap<String, GateRecord>) -> Option<String> {
-    let passes: Vec<_> = records
-        .iter()
-        .filter(|(_, record)| record.verdict == "pass")
-        .collect();
-    if passes.len() != 2 {
-        return None;
-    }
-    let metric = |record: &GateRecord, name: &str| {
-        record
-            .metrics
-            .as_ref()
-            .and_then(|metrics| metrics.get(name))
-            .and_then(serde_json::Value::as_f64)
+    let correct_pass = |engine: &str| {
+        records.get(engine).is_some_and(|record| {
+            record.verdict == "pass"
+                && record
+                    .metrics
+                    .as_ref()
+                    .and_then(|metrics| metrics.get("correctness"))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+        })
     };
-    let llama = records.get("llama")?;
-    let mistralrs = records.get("mistralrs")?;
-    let llama_ttft = metric(llama, "ttft_20k_s")?;
-    let mistral_ttft = metric(mistralrs, "ttft_20k_s")?;
-    if mistral_ttft * 1.1 < llama_ttft {
-        return Some("mistralrs".to_owned());
+    if correct_pass("llama") {
+        Some("llama".to_owned())
+    } else if correct_pass("mistralrs") {
+        Some("mistralrs".to_owned())
+    } else {
+        None
     }
-    if llama_ttft * 1.1 < mistral_ttft {
-        return Some("llama".to_owned());
-    }
-    let llama_tps = metric(llama, "decode_tps_1k")?;
-    let mistral_tps = metric(mistralrs, "decode_tps_1k")?;
-    if mistral_tps > llama_tps * 1.1 {
-        return Some("mistralrs".to_owned());
-    }
-    if llama_tps > mistral_tps * 1.1 {
-        return Some("llama".to_owned());
-    }
-    Some("mistralrs".to_owned())
 }
 
 fn stream_stall(input: &RuleInput) -> Option<Notification> {
@@ -312,6 +297,12 @@ fn stream_stall(input: &RuleInput) -> Option<Notification> {
         body,
         diff,
     ))
+}
+
+fn correctness_failed(input: &RuleInput) -> bool {
+    input.gate_records.values().any(|record| {
+        record.verdict == "bad_config" && record.reason.as_deref() == Some("incorrect_output")
+    })
 }
 
 fn kv_cache_q8(input: &RuleInput) -> Option<Notification> {
@@ -366,6 +357,9 @@ fn cache_reuse_unsupported(input: &RuleInput) -> Option<Notification> {
 }
 
 fn ctx_too_large(input: &RuleInput) -> Option<Notification> {
+    if correctness_failed(input) {
+        return None;
+    }
     let ctx = input.ctx?;
     let fit = confident_fit(input.fit.as_ref())?;
     if input.budget_ms == 0 || fit.estimate_ms(ctx) <= input.budget_ms {
@@ -421,6 +415,9 @@ fn tool_schema_heavy(input: &RuleInput) -> Option<Notification> {
 }
 
 fn does_not_fit(input: &RuleInput) -> Option<Notification> {
+    if correctness_failed(input) {
+        return None;
+    }
     let fit = confident_fit(input.fit.as_ref()).filter(|fit| {
         input.budget_ms > 0 && fit.estimate_ms(AGENT_PROMPT_TOKENS) > input.budget_ms
     })?;
@@ -724,6 +721,8 @@ mod tests {
             stage: Some("g3".into()),
             reason: None,
             fix_hint: None,
+            recommended: None,
+            excluded_reason: None,
             fingerprint: Some(fingerprint.into()),
             gate_version: Some(1),
             implementation: Some("llm-hub".into()),
@@ -785,13 +784,13 @@ mod tests {
     }
 
     #[test]
-    fn engine_switch_uses_gate_metrics_and_mistralrs_tie_break() {
+    fn engine_switch_prefers_a_correct_llama_pass() {
         let mut input = quiet();
-        input.configured_engine = "llama".into();
+        input.configured_engine = "mistralrs".into();
         let mut llama = gate_record("pass", "llama", "a");
-        llama.metrics = Some(serde_json::json!({"ttft_20k_s": 10.0, "decode_tps_1k": 5.0}));
+        llama.metrics = Some(serde_json::json!({"correctness": true, "ttft_20k_s": 20.0}));
         let mut mistralrs = gate_record("pass", "mistralrs", "b");
-        mistralrs.metrics = Some(serde_json::json!({"ttft_20k_s": 10.0, "decode_tps_1k": 5.0}));
+        mistralrs.metrics = Some(serde_json::json!({"correctness": true, "ttft_20k_s": 10.0}));
         input.gate_records.insert("llama".into(), llama);
         input.gate_records.insert("mistralrs".into(), mistralrs);
         input.gate_fingerprints.insert("llama".into(), "a".into());
@@ -799,7 +798,33 @@ mod tests {
             .gate_fingerprints
             .insert("mistralrs".into(), "b".into());
         let found = evaluate(&input, NOW);
-        assert!(only(&found, RULE_ENGINE_SWITCH).body.contains("mistralrs"));
+        assert!(
+            only(&found, RULE_ENGINE_SWITCH)
+                .body
+                .contains("recommend llama")
+        );
+    }
+
+    #[test]
+    fn engine_switch_uses_mistralrs_only_when_llama_has_no_correct_pass() {
+        let mut input = quiet();
+        input.configured_engine = "llama".into();
+        let mut wrong_llama = gate_record("pass", "llama", "a");
+        wrong_llama.metrics = Some(serde_json::json!({"correctness": false}));
+        let mut mistralrs = gate_record("pass", "mistralrs", "b");
+        mistralrs.metrics = Some(serde_json::json!({"correctness": true}));
+        input.gate_records.insert("llama".into(), wrong_llama);
+        input.gate_records.insert("mistralrs".into(), mistralrs);
+        input.gate_fingerprints.insert("llama".into(), "a".into());
+        input
+            .gate_fingerprints
+            .insert("mistralrs".into(), "b".into());
+        let found = evaluate(&input, NOW);
+        assert!(
+            only(&found, RULE_ENGINE_SWITCH)
+                .body
+                .contains("recommend mistralrs")
+        );
     }
 
     #[test]
@@ -928,6 +953,21 @@ mod tests {
             "A full 131,072 token prompt on big-model needs ~21.8 min to prefill at 100 tok/s, \
              over the ~5.0 min budget. 28,672 tokens need ~4.8 min."
         );
+    }
+
+    #[test]
+    fn incorrect_output_never_proposes_a_context_change() {
+        let mut input = RuleInput {
+            ctx: Some(131_072),
+            ..quiet()
+        };
+        let mut record = gate_record("bad_config", "llama", "current");
+        record.reason = Some("incorrect_output".into());
+        input.gate_records.insert("llama".into(), record);
+
+        let out = evaluate(&input, NOW);
+
+        assert!(by_rule(&out, RULE_CTX_TOO_LARGE).is_empty());
     }
 
     #[test]
@@ -1115,6 +1155,19 @@ mod tests {
             "big-model does not fit this machine for agent use: a 20,000 token prompt needs \
              ~4.6 min at 73 tok/s. Use it for short chat only, or remove it."
         );
+    }
+
+    #[test]
+    fn estimated_20k_prefill_over_120_seconds_rejects_agent_use() {
+        let input = RuleInput {
+            fit: Some(linear(6.001)),
+            budget_ms: 120_000,
+            ..quiet()
+        };
+
+        let out = evaluate(&input, NOW);
+
+        assert_eq!(by_rule(&out, RULE_DOES_NOT_FIT).len(), 1);
     }
 
     #[test]

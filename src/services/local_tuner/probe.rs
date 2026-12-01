@@ -2,11 +2,12 @@
 //! It never runs on the request path and never starts a stopped server.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::StatusCode;
+use serde::Deserialize;
 
 use super::gate::{FingerprintEngine, fingerprint};
 use super::llama_swap::{self, EffectiveFlags, RunningModel};
@@ -161,6 +162,42 @@ fn auto_approve_eligible(
         && state.notifier().get(&notification.id).is_some_and(|item| {
             item.status == NotificationStatus::Pending && item.kind == NotificationKind::Proposal
         })
+        && correctness_allows_auto_approval(state, profile, notification)
+}
+
+fn correctness_allows_auto_approval(
+    state: &AppState,
+    profile: &ProfileConfig,
+    notification: &Notification,
+) -> bool {
+    let Some(model) = notification.model.as_deref() else {
+        return false;
+    };
+    let qualified = format!("{}/{model}", profile.name);
+    let current = state.local_tuner().gate_records();
+    let engine = profile
+        .local
+        .as_ref()
+        .and_then(|_| state.local_pool().rows(&profile.name))
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row.id == model)
+                .map(|row| row.engine.as_str().to_owned())
+        })
+        .unwrap_or_else(|| "llama".to_owned());
+    gate_allows_auto_approval(current.get(&format!("{qualified}/{engine}")))
+}
+
+fn gate_allows_auto_approval(record: Option<&GateRecord>) -> bool {
+    record.is_none_or(|record| {
+        record.reason.as_deref() != Some("incorrect_output")
+            && record
+                .metrics
+                .as_ref()
+                .and_then(|metrics| metrics.get("correctness"))
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+    })
 }
 
 fn diff_touches_only_registry_changes(diff: &FlagDiff) -> bool {
@@ -296,6 +333,56 @@ async fn read_store(
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct KeepListRow {
+    hub_model: String,
+    engine: Option<String>,
+    recommended: Option<bool>,
+    excluded_reason: Option<String>,
+}
+
+fn read_excluded(gate_file: &Path) -> Vec<GateRecord> {
+    let Some(directory) = gate_file.parent() else {
+        return Vec::new();
+    };
+    let path = directory.join("keep-list.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_excluded(&text)
+}
+
+fn parse_excluded(text: &str) -> Vec<GateRecord> {
+    let Ok(rows) = serde_json::from_str::<Vec<KeepListRow>>(text) else {
+        return Vec::new();
+    };
+    rows.into_iter()
+        .filter(|row| row.recommended == Some(false))
+        .filter_map(|row| {
+            let model = row.hub_model.strip_prefix("local/")?.to_owned();
+            Some(GateRecord {
+                model,
+                verdict: "excluded".to_owned(),
+                path: None,
+                size: None,
+                mtime: None,
+                engine: row.engine,
+                outcome: Some("final".to_owned()),
+                stage: None,
+                reason: Some("keep_list_excluded".to_owned()),
+                fix_hint: None,
+                recommended: Some(false),
+                excluded_reason: row.excluded_reason,
+                fingerprint: None,
+                gate_version: None,
+                implementation: Some("keep-list".to_owned()),
+                metrics: None,
+                started_ms: None,
+            })
+        })
+        .collect()
+}
+
 async fn read_gate_records(profiles: &[&ProfileConfig]) -> HashMap<String, GateRecord> {
     let paths: Vec<_> = profiles
         .iter()
@@ -309,26 +396,30 @@ async fn read_gate_records(profiles: &[&ProfileConfig]) -> HashMap<String, GateR
     tokio::task::spawn_blocking(move || {
         let mut out = HashMap::new();
         for (profile, path) in paths {
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    for line in text.lines() {
+                        let Ok(record) = serde_json::from_str::<GateRecord>(line) else {
+                            continue;
+                        };
+                        let Some(engine) = record
+                            .engine
+                            .as_deref()
+                            .or_else(|| (record.verdict == "pass").then_some("mistralrs"))
+                        else {
+                            continue;
+                        };
+                        out.insert(format!("{profile}/{}/{engine}", record.model), record);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     tracing::debug!(file = %path.display(), "tuner probe cannot read gate records: {error}");
-                    continue;
                 }
-            };
-            for line in text.lines() {
-                let Ok(record) = serde_json::from_str::<GateRecord>(line) else {
-                    continue;
-                };
-                let Some(engine) = record
-                    .engine
-                    .as_deref()
-                    .or_else(|| (record.verdict == "pass").then_some("mistralrs"))
-                else {
-                    continue;
-                };
-                out.insert(format!("{profile}/{}/{engine}", record.model), record);
+            }
+            for excluded in read_excluded(&path) {
+                let key = format!("{profile}/{}/keep-list", excluded.model);
+                out.entry(key).or_insert(excluded);
             }
         }
         out
@@ -1009,6 +1100,24 @@ mod tests {
     }
 
     #[test]
+    fn excluded_keep_list_rows_are_visible_and_legacy_rows_are_ignored() {
+        let records = parse_excluded(
+            r#"[
+                {"hub_model":"local/wrong","recommended":false,"excluded_reason":"off-topic"},
+                {"hub_model":"local/kept","recommended":true},
+                {"hub_model":"local/legacy"}
+            ]"#,
+        );
+
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].model, "wrong");
+        assert_eq!(records[0].verdict, "excluded");
+        assert_eq!(records[0].recommended, Some(false));
+        assert_eq!(records[0].excluded_reason.as_deref(), Some("off-topic"));
+        assert!(parse_excluded("{").is_empty());
+    }
+
+    #[test]
     fn auto_approval_rejects_advisories_off_list_rules_and_non_flag_changes() {
         let profile = HubConfig::from_map(&HashMap::from([
             ("LLM_HUB_PROFILES".to_owned(), "local".to_owned()),
@@ -1060,6 +1169,36 @@ mod tests {
             state.notifier().notify(notification.clone());
             assert!(!auto_approve_eligible(&state, &profile, &notification));
         }
+    }
+
+    #[test]
+    fn incorrect_gate_output_blocks_auto_approval() {
+        let mut record = GateRecord {
+            model: "gemma".into(),
+            verdict: "bad_config".into(),
+            path: None,
+            size: None,
+            mtime: None,
+            engine: Some("llama".into()),
+            outcome: Some("final".into()),
+            stage: Some("g2".into()),
+            reason: Some("incorrect_output".into()),
+            fix_hint: Some("use another model".into()),
+            recommended: None,
+            excluded_reason: None,
+            fingerprint: None,
+            gate_version: Some(1),
+            implementation: Some("llm-hub".into()),
+            metrics: Some(serde_json::json!({"correctness": false})),
+            started_ms: None,
+        };
+
+        assert!(!gate_allows_auto_approval(Some(&record)));
+        record.reason = None;
+        assert!(!gate_allows_auto_approval(Some(&record)));
+        record.metrics = Some(serde_json::json!({"correctness": true}));
+        assert!(gate_allows_auto_approval(Some(&record)));
+        assert!(gate_allows_auto_approval(None));
     }
 
     #[test]
