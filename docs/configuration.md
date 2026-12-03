@@ -85,9 +85,6 @@ A native profile sets `LLM_HUB_<NAME>_KIND=local`. The hub serves each model fro
 | `LLM_HUB_<NAME>_LLAMA_BIN` | `~/.local/bin/llama` or `llama` on PATH | llama.cpp server binary. |
 | `LLM_HUB_<NAME>_MODELS_DIR` | `~/models` | Folder that contains pinned `<id>.gguf` files. |
 | `LLM_HUB_<NAME>_HF_CACHE` | `~/.cache/huggingface/hub` | Hugging Face cache searched for registry files. |
-| `LLM_HUB_<NAME>_GATE_FILE` | `~/.config/llama/mistralrs-gates.jsonl` | JSONL pass records for mistral.rs model files. |
-| `LLM_HUB_<NAME>_UNGATED_MODELS` | empty | Comma-separated mistral.rs model ids that may start without a pass. |
-| `LLM_HUB_<NAME>_ALLOW_UNGATED` | `false` | Allow every mistral.rs row to start without a pass. |
 
 The native profile keys come only from process environment or `.env`. The Profiles page does not write or change them.
 

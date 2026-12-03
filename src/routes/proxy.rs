@@ -2766,9 +2766,7 @@ impl<'a> AttemptSender<'a> {
                 LocalModel::NoRoom(message) => return Ok(local_no_room(&message)),
             };
         let api_base = lease.as_ref().map(local_api_base);
-        // llama.cpp keeps one KV cache per slot, so a stream must keep its slot. mistral.rs
-        // needs no hint: its prefix cache (`prefix_cache_n`, on by default) matches any
-        // request's tokens, and its `session_id` field is an agentic-session key, not a cache key.
+        // llama.cpp keeps one KV cache per slot, so a stream must keep its slot.
         let body = match lease.as_ref() {
             Some(lease) if bare_path(self.path.as_str()).ends_with(CHAT_ENDPOINT) => {
                 match lease.llama_slots() {

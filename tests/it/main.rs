@@ -15,7 +15,6 @@ mod copilot_admin;
 mod fallback_resilience;
 mod insights_api;
 mod local_serving;
-mod local_serving_mistralrs;
 mod local_serving_watchdog;
 mod local_tuner_gate;
 mod managed_process;

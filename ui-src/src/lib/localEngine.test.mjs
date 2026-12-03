@@ -3,13 +3,12 @@ import test from "node:test";
 
 import { engineBadgeLabel, nextEngineSwitch } from "./localEngine.ts";
 
-test("engine badge names llama and mistral.rs", () => {
+test("engine badge names llama", () => {
   assert.equal(engineBadgeLabel("llama"), "llama");
-  assert.equal(engineBadgeLabel("mistralrs"), "mistral.rs");
 });
 
 test("engine switch keeps the selected engine and rejects invalid or unchanged values", () => {
   assert.equal(nextEngineSwitch("llama", "llama"), null);
-  assert.equal(nextEngineSwitch("llama", "mistralrs"), "mistralrs");
-  assert.equal(nextEngineSwitch("mistralrs", "unknown"), null);
+  assert.equal(nextEngineSwitch("llama", "mistralrs"), null);
+  assert.equal(nextEngineSwitch("llama", "unknown"), null);
 });

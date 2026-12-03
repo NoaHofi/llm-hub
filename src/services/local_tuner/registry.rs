@@ -321,12 +321,12 @@ mod tests {
 
     #[test]
     fn keeps_the_engine_column() {
-        let row = "m|org/m|m.gguf|5|8192|Q4|--jinja| ~/bin/llama |mistralrs \n";
+        let row = "m|org/m|m.gguf|5|8192|Q4|--jinja| ~/bin/llama |llama \n";
         let (_dir, path) = registry(row);
         apply(&path, "m", &diff(&["--x"], &[], Some(4096)), 1).unwrap();
         assert_eq!(
             read(&path),
-            "m|org/m|m.gguf|5|4096|Q4|--jinja --x| ~/bin/llama |mistralrs \n"
+            "m|org/m|m.gguf|5|4096|Q4|--jinja --x| ~/bin/llama |llama \n"
         );
     }
 

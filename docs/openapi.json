@@ -1719,37 +1719,6 @@
         }
       }
     },
-    "/api/local/gate": {
-      "get": {
-        "tags": [
-          "models"
-        ],
-        "summary": "Latest local gate verdicts",
-        "operationId": "list_local_gate_verdicts",
-        "responses": {
-          "200": {
-            "description": "Latest gate records by profile, model and engine",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid hub key.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/local/models/{profile}/{model}/engine": {
       "put": {
         "tags": [
@@ -1800,7 +1769,7 @@
             }
           },
           "400": {
-            "description": "Invalid engine or mistralrs gate.",
+            "description": "Invalid engine.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1831,98 +1800,6 @@
           },
           "500": {
             "description": "Registry write failed.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/local/models/{profile}/{model}/gate": {
-      "post": {
-        "tags": [
-          "models"
-        ],
-        "summary": "Run a local model gate",
-        "operationId": "run_local_model_gate",
-        "parameters": [
-          {
-            "name": "profile",
-            "in": "path",
-            "description": "Local profile name",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "model",
-            "in": "path",
-            "description": "Registry model id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "description": "Optional engine selection",
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RunLocalGateInput"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "description": "The gate started",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid engine or model file.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or invalid hub key.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Unknown local profile or model.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorBody"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "The model is running or already being gated.",
             "content": {
               "application/json": {
                 "schema": {
@@ -4176,7 +4053,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Merged model list with <profile>/<model> ids. Local entries include an `engine` field: `llama` or `mistralrs`.",
+            "description": "Merged model list with <profile>/<model> ids. Local entries include an `engine` field: `llama`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5821,18 +5698,6 @@
           }
         }
       },
-      "RunLocalGateInput": {
-        "type": "object",
-        "properties": {
-          "engine": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The engine to test. The registry engine is used when omitted."
-          }
-        }
-      },
       "SetLocalEngineInput": {
         "type": "object",
         "required": [
@@ -5841,7 +5706,7 @@
         "properties": {
           "engine": {
             "type": "string",
-            "description": "The engine name: `llama` or `mistralrs`."
+            "description": "The engine name: `llama`."
           }
         }
       },

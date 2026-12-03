@@ -35,8 +35,6 @@ curl -H 'Content-Type: application/json' \
   <hub-url>/v1/chat/completions
 ```
 
-For a mistral.rs row, use `--reasoning off` when the worker returns no stream data. The native worker supports context size, temperature, top-p, top-k, min-p, reasoning, multimodal projector and tokenizer model flags in `extra_flags`.
-
 ### Apply native registry changes
 
 Approve edits the selected row under `LLM_HUB_<NAME>_REGISTRY` or `LLM_HUB_<NAME>_TUNER_REGISTRY`. It changes only column 5 and column 7. It keeps column 9, the engine name, unchanged. Set `LLM_HUB_<NAME>_TUNER_APPLY_COMMAND` to a command that loads the changed registry and restarts only the process that the change requires.
@@ -134,40 +132,11 @@ A refusal that changes which model serves the request, or that causes the 400, a
 notification (severity `warning`), at most one per profile and model every 10 minutes. The hub keeps that 10-minute window in memory only. The guard lets every request
 through for a model without a confident fit.
 
-## Gate
-
-The local model gate tests one model with one engine without using the request path. It runs G0
-preflight, waits up to 120 seconds for the server at G1, sends a 1,024-token smoke prompt with a
-60-second limit at G2, then sends 10,240-token and 20,480-token scale prompts with a 120-second
-limit each at G3. It stops at the first non-pass result. G0 reserves a pool gate slot without
-stopping a loaded model; a running or already gated model is deferred instead. The gate process
-writes through the existing log and gate-file paths, and its successful record is available to the
-next tuner probe pass.
-
-Run a gate with `POST /api/local/models/{profile}/{model}/gate`. The JSON body accepts an optional
-`engine` of `llama` or `mistralrs`; when it is omitted, the hub uses the registry engine. The route
-returns 202 after starting the work in the background, and 409 when that model already has an active
-gate. `GET /api/local/gate` returns the latest records currently held by the tuner, keyed as
-`profile/model/engine`.
-
-A gate record has an outcome of `final` or `deferred`. A deferred attempt has no final verdict and
-needs another run. Final verdicts are `pass`, `too_slow`, `no_fit`, `bad_config`, `unsupported` or
-`missing`. The `stage`, `reason`, `fix_hint` and `metrics` fields explain the result and the timing
-measurements. The gate does not update the registry or restart a serving model.
-
-Speed without correct output is not a pass: the 1k smoke response must answer `17 × 23` with `391`.
-A timeout remains `too_slow` and never becomes `no_fit`; every 1k, 10k and 20k request must finish inside its stage limit.
-The tuner recommends a correctness-passing `llama` result by default and uses `mistralrs` only when it is the passing gate.
-A confident 20k prefill estimate over the 120-second budget warns that the model does not fit agent use.
-An incorrect-output gate blocks context-size changes and automatic approval; context changes address latency or capacity evidence only.
-The benchmark keep-list honors `recommended: false`, retains its `excluded_reason`, and keeps legacy rows without `recommended`.
-
 ## Rules
 
 The rules run after each probe pass and write to the Notifications page with the source
 `local_tuner`. A **proposal** carries a flag diff and offers Approve and Dismiss. An **advisory**
-offers Dismiss only and changes nothing. The `gate_rerun` proposal has no registry diff; approving
-it runs the gate in the background under the profile's apply lock.
+offers Dismiss only and changes nothing.
 
 Rules that compare time against a budget use the profile's prefill guard budget. Without a guard,
 they use `LLM_HUB_<NAME>_FIRST_BYTE_TIMEOUT_MS` when it is above 0, else
@@ -181,10 +150,6 @@ they use `LLM_HUB_<NAME>_FIRST_BYTE_TIMEOUT_MS` when it is above 0, else
 | `tool_schema_heavy` | advisory (info) | Tool definitions make up more than 50% of the prompt bytes of the model's successful requests in the last 7 days. The hub records prompt shapes in the SQLite store only, so with `LLM_HUB_STORE=json` this rule never fires. | Advice: use fewer MCP tools, or the client's bare mode. |
 | `harness_advice` | advisory (info) | For one client with at least 5 requests and a measured median prompt (failed calls that report no prompt tokens are left out of the median): a confident fit says the client's median prompt needs longer than the budget, or at least 30% of the client's requests to the model failed. A request counts as failed when it answered 5xx, 408 or 499, or succeeded without a first byte and without output tokens. Requests without a client signature do not count. | Advice: send a smaller prompt, use a client that sends this model smaller prompts, or switch to another local model whose confident fit meets the budget. One notification per client and model. |
 | `does_not_fit` | advisory (warning) | A confident fit says a 20,000-token prompt (a bare agent prompt) needs longer than the budget. | Verdict: use the model for short chat only, or remove it. When it fires, the rule skips `harness_advice` for that model. |
-| `gate_verdict` | advisory (warning) | The configured engine has a current-fingerprint final verdict of `no_fit`, `too_slow`, `unsupported` or `missing`. | Advice: drop this engine for this model. |
-| `gate_bad_flag` | proposal (warning) | The gate reported `bad_config` with reason `bad_flags`, its fix hint names a flag, and that flag is present in the effective command line. | Removes the captured flag from registry column 7. |
-| `gate_rerun` | proposal (warning) | A `bad_config` fingerprint changed, or the configured engine is `mistralrs` and its latest record is not a pass. | Has no registry diff. Approve runs the gate for the configured engine under the profile apply lock. |
-| `engine_switch` | advisory (info) | Both engines have current-fingerprint passes and the recommendation differs from registry column 9. | Names `PUT /api/local/models/{profile}/{model}/engine` to switch engines. The recommendation compares 20k TTFT, then 1k decode speed; a remaining tie goes to `mistralrs`. |
 
 `LLM_HUB_<NAME>_TUNER_AUTO_APPROVE` controls automatic approval. When it is unset, the allowlist
 contains only `cache_reuse_unsupported`. Set it to `off` to disable automatic approval. Otherwise,
@@ -226,7 +191,7 @@ id|repo|file|size_gb|ctx|quant|extra_flags[|bin_override[|engine]]
 | 5 `ctx` | The context size. `ctx_too_large` sets it. |
 | 7 `extra_flags` | Flags that go at the end of the server command line. Approve appends to it. |
 | 8 `bin_override` | A server binary override. Native llama.cpp uses it in place of `LLAMA_BIN`. |
-| 9 `engine` | `llama` or `mistralrs`. An empty value uses `llama`. |
+| 9 `engine` | `llama`. An empty value uses `llama`; `mistralrs` is rejected. |
 
 Lines that start with `#`, and blank lines, are comments. The hub keeps every comment, every
 other row and every column it does not edit byte for byte, line endings included. When the hub

@@ -59,7 +59,7 @@ pub struct ProfilesQuery {
     pub include_excluded: Option<bool>,
 }
 
-#[utoipa::path(get, path = "/v1/models", tag = "models", summary = "List models", params(ProfilesQuery), responses((status = 200, description = "Merged model list with <profile>/<model> ids. Local entries include an `engine` field: `llama` or `mistralrs`.", body = Object), (status = 401, description = "Missing or invalid hub key.", body = ErrorBody)))]
+#[utoipa::path(get, path = "/v1/models", tag = "models", summary = "List models", params(ProfilesQuery), responses((status = 200, description = "Merged model list with <profile>/<model> ids. Local entries include an `engine` field: `llama`.", body = Object), (status = 401, description = "Missing or invalid hub key.", body = ErrorBody)))]
 pub async fn list_models(
     State(state): State<AppState>,
     Query(query): Query<ProfilesQuery>,

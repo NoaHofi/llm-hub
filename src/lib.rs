@@ -63,9 +63,6 @@ async fn serve(hub: Hub) {
     if run_smart_auto_command().await {
         return;
     }
-    if run_local_worker_command().await {
-        return;
-    }
     if run_setup_command().await {
         return;
     }
@@ -467,9 +464,6 @@ Other:
   llm-hub smart-auto export --workflow <id> --out <path>
                                   write a workflow's Smart Auto history into the generated
                                   block of a Markdown file (git-tracked files are refused)
-  llm-hub local-worker --id <id> --model <gguf> --port <port> [flags]
-                                  serve one local model with mistral.rs (needs the `mistralrs`
-                                  build); the hub starts it for `mistralrs` registry rows
 
 Bench:
   llm-hub local bench --keep-list <path> [--suite <list>] [--model <id>]
@@ -539,20 +533,6 @@ async fn run_cli_command() -> bool {
             std::process::exit(2);
         }
     }
-}
-
-/// `llm-hub local-worker --id … --model … --port … [mapped flags]` serves one local model. It runs
-/// before tracing starts. Returns true when the command was handled.
-async fn run_local_worker_command() -> bool {
-    if std::env::args().nth(1).as_deref() != Some("local-worker") {
-        return false;
-    }
-    let words: Vec<String> = std::env::args().skip(2).collect();
-    if let Err(message) = services::local_serving::worker::run(&words).await {
-        eprintln!("llm-hub local-worker: {message}");
-        std::process::exit(1);
-    }
-    true
 }
 
 /// `llm-hub smart-auto export --workflow <id> --out <path>`. It runs before tracing starts, so no
@@ -742,8 +722,6 @@ fn api_router(state: &AppState) -> OpenApiRouter<AppState> {
         .route("/v1/models/{*id}", get(routes::proxy::get_model_by_id))
         .routes(routes!(admin::list_profiles, admin::upsert_profile))
         .routes(routes!(admin::set_local_model_engine))
-        .routes(routes!(admin::run_local_model_gate))
-        .routes(routes!(admin::list_local_gate_verdicts))
         .routes(routes!(admin::delete_profile))
         .routes(routes!(admin::test_profile))
         .routes(routes!(claude_code::settings))
@@ -977,7 +955,6 @@ mod tests {
             ("LLM_HUB_LOCAL_KIND", "local"),
             ("LLM_HUB_LOCAL_REGISTRY", registry.to_str().unwrap()),
             ("LLM_HUB_LOCAL_MODELS_DIR", models.to_str().unwrap()),
-            ("LLM_HUB_LOCAL_ALLOW_UNGATED", "true"),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -1001,8 +978,15 @@ mod tests {
             .send()
             .await
             .unwrap();
+        assert_eq!(put.status(), reqwest::StatusCode::BAD_REQUEST);
+        let put = client
+            .put(format!("{base}/api/local/models/local/m/engine"))
+            .json(&json!({"engine":"llama"}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(put.status(), reqwest::StatusCode::OK);
-        assert_eq!(put.json::<Value>().await.unwrap()["engine"], "mistralrs");
+        assert_eq!(put.json::<Value>().await.unwrap()["engine"], "llama");
 
         let list = client
             .get(format!("{base}/v1/models"))
@@ -1016,93 +1000,7 @@ mod tests {
             .iter()
             .find(|model| model["id"] == "local/m")
             .unwrap();
-        assert_eq!(local["engine"], "mistralrs");
-    }
-
-    #[tokio::test]
-    async fn local_gate_route_accepts_then_rejects_a_duplicate_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let registry = dir.path().join("registry.txt");
-        std::fs::write(&registry, "m|org/m|m.gguf|1|4096||||llama\n").unwrap();
-        let models = dir.path().join("models");
-        std::fs::create_dir_all(&models).unwrap();
-        std::fs::write(models.join("m.gguf"), vec![0_u8; 8]).unwrap();
-        let vars: HashMap<String, String> = [
-            ("LLM_HUB_PROFILES", "local"),
-            ("LLM_HUB_LOCAL_KIND", "local"),
-            ("LLM_HUB_LOCAL_REGISTRY", registry.to_str().unwrap()),
-            ("LLM_HUB_LOCAL_MODELS_DIR", models.to_str().unwrap()),
-            ("LLM_HUB_LOCAL_LLAMA_BIN", "missing-llama-server"),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect();
-        let state = AppState::with_seams(
-            HubConfig::from_map(&vars).unwrap(),
-            None,
-            Arc::new(MemoryCredentialStore::default()),
-            Arc::new(FakeGhCli::new(GhOutcome::NotInstalled)),
-        )
-        .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let router = build_router(state.clone());
-        tokio::spawn(async move { axum::serve(listener, router).await });
-        let client = crate::services::http_client::client();
-        let url = format!("{base}/api/local/models/local/m/gate");
-        let held = crate::routes::admin::ActiveGateRun::acquire("local/m".to_owned()).unwrap();
-        let duplicate = client.post(&url).json(&json!({})).send().await.unwrap();
-        assert_eq!(duplicate.status(), reqwest::StatusCode::CONFLICT);
-        drop(held);
-        let accepted = client.post(&url).json(&json!({})).send().await.unwrap();
-        assert_eq!(accepted.status(), reqwest::StatusCode::ACCEPTED);
-    }
-
-    #[tokio::test]
-    async fn local_gate_routes_validate_input_and_report_records() {
-        let (base, state) = serve_hub_with_auth_state().await;
-        state.local_tuner().set_gate_records(HashMap::from([(
-            "local/m/llama".to_owned(),
-            crate::services::local_serving::gate_file::GateRecord {
-                model: "m".to_owned(),
-                verdict: "pass".to_owned(),
-                path: None,
-                size: None,
-                mtime: None,
-                engine: Some("llama".to_owned()),
-                outcome: Some("final".to_owned()),
-                stage: Some("g3".to_owned()),
-                reason: None,
-                fix_hint: None,
-                recommended: None,
-                excluded_reason: None,
-                fingerprint: Some("fingerprint".to_owned()),
-                gate_version: Some(1),
-                implementation: Some("llm-hub".to_owned()),
-                metrics: Some(json!({})),
-                started_ms: Some(1),
-            },
-        )]));
-        let client = crate::services::http_client::client();
-
-        let missing = client
-            .post(format!("{base}/api/local/models/local/m/gate"))
-            .bearer_auth(MASTER_KEY)
-            .json(&json!({"engine": "other"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
-
-        let listed = client
-            .get(format!("{base}/api/local/gate"))
-            .bearer_auth(MASTER_KEY)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(listed.status(), reqwest::StatusCode::OK);
-        let body = listed.json::<Value>().await.unwrap();
-        assert_eq!(body["records"]["local/m/llama"]["verdict"], "pass");
+        assert_eq!(local["engine"], "llama");
     }
 
     #[tokio::test]

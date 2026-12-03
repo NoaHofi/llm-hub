@@ -16,7 +16,7 @@ export interface HubModelPrice extends HubPriceRates {
   readonly long_context?: HubLongContextPrice;
 }
 
-export type LocalEngine = "llama" | "mistralrs";
+export type LocalEngine = "llama";
 
 export interface HubModel {
   readonly id: string;

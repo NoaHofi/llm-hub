@@ -7,6 +7,8 @@ use crate::services::local_tuner::registry::row_id;
 
 const MIN_COLS: usize = 5;
 const GGUF_EXTENSION: &str = "gguf";
+const REMOVED_MISTRALRS: &str =
+    "the mistralrs engine was removed; serve the model with llama-server (engine llama)";
 
 /// The inference engine that serves a registry row.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -14,8 +16,6 @@ pub enum Engine {
     /// llama.cpp's `llama-server`, the default when column 9 is empty or missing.
     #[default]
     Llama,
-    /// The in-process mistral.rs worker.
-    Mistralrs,
 }
 
 impl Engine {
@@ -23,7 +23,6 @@ impl Engine {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Llama => "llama",
-            Self::Mistralrs => "mistralrs",
         }
     }
 
@@ -31,10 +30,8 @@ impl Engine {
     pub fn from_name(value: &str) -> Result<Self, String> {
         match value.trim() {
             "llama" => Ok(Self::Llama),
-            "mistralrs" => Ok(Self::Mistralrs),
-            other => Err(format!(
-                "unknown engine {other:?}; expected llama or mistralrs"
-            )),
+            "mistralrs" => Err(REMOVED_MISTRALRS.to_owned()),
+            other => Err(format!("unknown engine {other:?}; expected llama")),
         }
     }
 }
@@ -250,7 +247,7 @@ fn parse_row(line: &str) -> Result<RegistryRow, String> {
 fn parse_engine(value: &str) -> Result<Engine, String> {
     match value {
         "" | "llama" => Ok(Engine::Llama),
-        "mistralrs" => Ok(Engine::Mistralrs),
+        "mistralrs" => Err(REMOVED_MISTRALRS.to_owned()),
         other => Err(format!("unknown engine {other:?}")),
     }
 }
@@ -283,9 +280,10 @@ mod tests {
             d|org/d|d.gguf|6|1024|Q8_0|--jinja||mistralrs\n\
             e|org/e|e.gguf|6|1024|Q8_0|||llama\n";
         let parsed = parse(text);
-        assert_eq!(parsed.warnings, Vec::<String>::new());
+        assert_eq!(parsed.warnings.len(), 1);
+        assert!(parsed.warnings[0].contains("the mistralrs engine was removed"));
         let ids: Vec<&str> = parsed.rows.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids, ["a", "b", "c", "d", "e"]);
+        assert_eq!(ids, ["a", "b", "c", "e"]);
         let a = &parsed.rows[0];
         assert!((a.size_gb - 4.3).abs() < f64::EPSILON);
         assert_eq!(
@@ -304,9 +302,7 @@ mod tests {
             Some("~/bin/llama-server")
         );
         assert_eq!(parsed.rows[2].extra_flags, "");
-        assert_eq!(parsed.rows[3].engine, Engine::Mistralrs);
-        assert_eq!(parsed.rows[3].bin_override, None);
-        assert_eq!(parsed.rows[4].engine, Engine::Llama);
+        assert_eq!(parsed.rows[3].engine, Engine::Llama);
     }
 
     #[test]
@@ -319,13 +315,20 @@ mod tests {
         )
         .unwrap();
 
-        set_engine(&path, "a", Engine::Mistralrs).unwrap();
+        set_engine(&path, "a", Engine::Llama).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             text,
-            "# keep this\na|org/a|a.gguf|4.3|8192|Q4_K_M|--jinja|~/llama|mistralrs\r\nb|org/b|b.gguf|1|4096|||llama-server|llama\n"
+            "# keep this\na|org/a|a.gguf|4.3|8192|Q4_K_M|--jinja|~/llama|llama\r\nb|org/b|b.gguf|1|4096|||llama-server|llama\n"
         );
+    }
+
+    #[test]
+    fn from_name_rejects_the_removed_mistralrs_engine() {
+        let err = Engine::from_name("mistralrs").unwrap_err();
+        assert!(err.contains("mistralrs engine was removed"), "{err}");
+        assert!(Engine::from_name("other").unwrap_err().contains("unknown"));
     }
 
     #[test]
