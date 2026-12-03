@@ -5,21 +5,35 @@ import { KeepWarmPanel } from "../components/KeepWarmPanel";
 import { LocalModelEngineControl } from "../components/LocalModelEngineControl";
 import { MediaFallbackPanel } from "../components/MediaFallbackPanel";
 import { MixTable, type MixRow } from "../components/MixTable";
+import { Segmented } from "../components/Segmented";
 import { Panel } from "../components/Panel";
 import { PriceHeader } from "../components/PriceHeader";
 import { Pill, type PillTone } from "../components/Pill";
 import { formatNumber } from "../lib/format";
 import { formatPrice, longContextLabel, longContextTitle, parsePriceSort, sortByPrice } from "../lib/pricing";
 import { setQueryParam, useRoute } from "../lib/router";
-import type { HubMeta, HubModel, ProfileRow } from "../lib/types";
+import type { HubMeta, HubModel, HubModelPrice, ProfileRow } from "../lib/types";
 import "../styles/screens/models.css";
 
+import { ModelExclusions } from "./ModelExclusions";
+
 const COPIED_MS = 1500;
+type ModelsView = "models" | "rules";
+
+const MODEL_VIEWS: readonly { readonly value: ModelsView; readonly label: string }[] = [
+  { value: "models", label: "Models" },
+  { value: "rules", label: "Rules" },
+];
+
+function modelsView(value: string | null): ModelsView {
+  return value === "rules" ? "rules" : "models";
+}
 
 interface ModelsScreenProps {
   readonly models: readonly HubModel[];
   readonly profiles: readonly ProfileRow[];
   readonly meta: HubMeta | null;
+  readonly prices: ReadonlyMap<string, HubModelPrice>;
   readonly onCopy: (id: string) => void;
   readonly onSaved: () => void;
   readonly onToast: (message: string, isError?: boolean) => void;
@@ -47,8 +61,9 @@ function upstreamState(profile: ProfileRow): UpstreamState {
   return profile.healthy === false ? { tone: "danger", label: "down" } : { tone: "neutral", label: "unknown" };
 }
 
-export function ModelsScreen({ models, profiles, meta, onCopy, onSaved, onToast }: ModelsScreenProps) {
+export function ModelsScreen({ models, profiles, meta, prices, onCopy, onSaved, onToast }: ModelsScreenProps) {
   const route = useRoute();
+  const view = modelsView(route.query.get("view"));
   const activeProfile = route.query.get("profile") ?? "";
   const query = route.query.get("q") ?? "";
   const priceSort = parsePriceSort(route.query.get("sort"));
@@ -143,7 +158,19 @@ export function ModelsScreen({ models, profiles, meta, onCopy, onSaved, onToast 
         </span>
       </div>
 
-      <div className="models-grid">
+      <div className="models-views">
+        <Segmented
+          label="Models view"
+          options={MODEL_VIEWS}
+          value={view}
+          onChange={(next) => setQueryParam("view", next === "models" ? null : next)}
+        />
+      </div>
+
+      {view === "rules" ? (
+        <ModelExclusions profiles={profiles} models={models} prices={prices} />
+      ) : (
+        <div className="models-grid">
         <Panel className="models-list">
           <div className="models-toolbar">
             {profileNames.length > 1 ? (
@@ -324,7 +351,8 @@ export function ModelsScreen({ models, profiles, meta, onCopy, onSaved, onToast 
             </Panel>
           ) : null}
         </div>
-      </div>
+        </div>
+      )}
     </section>
   );
 }
