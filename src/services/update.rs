@@ -16,22 +16,6 @@ struct Release {
     assets: Vec<Asset>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ReleaseStream {
-    Normal,
-    Mistralrs,
-}
-
-impl ReleaseStream {
-    fn system() -> Self {
-        if cfg!(feature = "mistralrs") {
-            Self::Mistralrs
-        } else {
-            Self::Normal
-        }
-    }
-}
-
 #[derive(Deserialize)]
 struct Asset {
     name: String,
@@ -175,21 +159,6 @@ pub async fn check_now(state: &AppState, apply: bool) -> bool {
     true
 }
 
-/// The `cargo build` arguments for a source rebuild. A binary built with the
-/// `mistralrs` feature keeps it, so the rebuilt binary has the same engines.
-fn cargo_build_args() -> &'static [&'static str] {
-    let mistralrs = cfg!(feature = "mistralrs");
-    cargo_build_args_for(mistralrs)
-}
-
-fn cargo_build_args_for(mistralrs: bool) -> &'static [&'static str] {
-    if mistralrs {
-        &["build", "--release", "--features", "mistralrs"]
-    } else {
-        &["build", "--release"]
-    }
-}
-
 /// Runs git and cargo inside the source checkout.
 trait RepoCommands {
     async fn run(
@@ -236,7 +205,6 @@ struct Updater<C> {
     current: PathBuf,
     latest_release_url: String,
     compare_url: String,
-    release_stream: ReleaseStream,
     /// How far the update may move from the running version.
     level: UpdateLevel,
     commands: C,
@@ -246,22 +214,15 @@ struct Updater<C> {
 
 impl Updater<SystemCommands> {
     fn system(current: PathBuf, level: UpdateLevel) -> Self {
-        let release_stream = ReleaseStream::system();
         Self {
             current,
-            latest_release_url: match (release_stream, level) {
-                (ReleaseStream::Normal, UpdateLevel::Major) => {
+            latest_release_url: match level {
+                UpdateLevel::Major => {
                     format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
                 }
-                (ReleaseStream::Normal, _) => {
-                    format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=100")
-                }
-                (ReleaseStream::Mistralrs, _) => {
-                    format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=30")
-                }
+                _ => format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=100"),
             },
             compare_url: format!("https://api.github.com/repos/{GITHUB_REPO}/compare"),
-            release_stream,
             level,
             commands: SystemCommands,
             is_supervised: crate::services::restart::is_supervised,
@@ -291,17 +252,13 @@ impl<C: RepoCommands> Updater<C> {
         }
 
         let Some(release) = self.fetch_latest().await? else {
-            if self.release_stream == ReleaseStream::Mistralrs {
-                println!("no mistral.rs release found yet; waiting");
-            } else {
-                println!(
-                    "no release inside the {} update level; waiting",
-                    self.level.as_str()
-                );
-            }
+            println!(
+                "no release inside the {} update level; waiting",
+                self.level.as_str()
+            );
             return Ok(UpdateOutcome::AlreadyUpToDate);
         };
-        let latest = release_version_tag(&release.tag_name, self.release_stream);
+        let latest = release_version_tag(&release.tag_name);
         if latest == release_version() {
             println!("already up to date (v{VERSION})");
             return Ok(UpdateOutcome::AlreadyUpToDate);
@@ -311,10 +268,6 @@ impl<C: RepoCommands> Updater<C> {
             .iter()
             .find(|a| a.name == expected_asset_name())
         else {
-            if self.release_stream == ReleaseStream::Mistralrs {
-                println!("no mistral.rs release asset found for this platform; waiting");
-                return Ok(UpdateOutcome::AlreadyUpToDate);
-            }
             return Err(format!(
                 "no release asset named {} in v{latest}",
                 expected_asset_name()
@@ -356,12 +309,16 @@ impl<C: RepoCommands> Updater<C> {
             return CheckReport::new(
                 None,
                 UpdateResultKind::Skipped,
-                "no eligible release found".into(),
+                format!("no release inside the {} update level", self.level.as_str()),
             );
         };
-        let latest = release_version_tag(&release.tag_name, self.release_stream);
-        if let Some(report) = self.release_status(&release, &latest) {
-            return report;
+        let latest = release_version_tag(&release.tag_name);
+        if latest == release_version() {
+            return CheckReport::new(
+                Some(latest),
+                UpdateResultKind::UpToDate,
+                format!("running v{VERSION}, the latest version"),
+            );
         }
         let change_info = self.fetch_changes(&release.tag_name).await;
         if !auto_update_enabled {
@@ -432,12 +389,7 @@ impl<C: RepoCommands> Updater<C> {
 
     async fn eligible_release(&self) -> Result<Option<Release>, CheckReport> {
         match self.fetch_latest().await {
-            Ok(release) => {
-                if release.is_none() {
-                    tracing::debug!("no mistral.rs release found yet; waiting");
-                }
-                Ok(release)
-            }
+            Ok(release) => Ok(release),
             Err(error) => {
                 tracing::debug!("update check failed: {error}");
                 Err(CheckReport::new(
@@ -447,30 +399,6 @@ impl<C: RepoCommands> Updater<C> {
                 ))
             }
         }
-    }
-
-    fn release_status(&self, release: &Release, latest: &str) -> Option<CheckReport> {
-        if latest == release_version() {
-            return Some(CheckReport::new(
-                Some(latest.to_owned()),
-                UpdateResultKind::UpToDate,
-                format!("running v{VERSION}, the latest version"),
-            ));
-        }
-        if self.release_stream == ReleaseStream::Mistralrs
-            && !release
-                .assets
-                .iter()
-                .any(|asset| asset.name == expected_asset_name())
-        {
-            tracing::debug!("no mistral.rs release asset found for this platform; waiting");
-            return Some(CheckReport::new(
-                Some(latest.to_owned()),
-                UpdateResultKind::Skipped,
-                "latest release has no asset for this platform".into(),
-            ));
-        }
-        None
     }
 
     /// Source installs are stale when upstream has new commits, not when a new
@@ -579,7 +507,7 @@ impl<C: RepoCommands> Updater<C> {
         let set_aside = set_aside_if_running_build(&self.current, &built)?;
         if let Err(e) = self
             .commands
-            .run(repo, "cargo", cargo_build_args(), BUILD_HINT)
+            .run(repo, "cargo", &["build", "--release"], BUILD_HINT)
             .await
         {
             restore_set_aside(set_aside.as_deref(), &built);
@@ -624,26 +552,18 @@ impl<C: RepoCommands> Updater<C> {
             .map_err(|e| e.to_string())?
             .error_for_status()
             .map_err(|e| e.to_string())?;
-        match self.release_stream {
-            ReleaseStream::Normal if self.level == UpdateLevel::Major => response
+        if self.level == UpdateLevel::Major {
+            response
                 .json::<Release>()
                 .await
                 .map(Some)
-                .map_err(|e| e.to_string()),
-            ReleaseStream::Normal => response
+                .map_err(|e| e.to_string())
+        } else {
+            response
                 .json::<Vec<Release>>()
                 .await
                 .map(|releases| self.newest_in_level(releases))
-                .map_err(|e| e.to_string()),
-            ReleaseStream::Mistralrs => response
-                .json::<Vec<Release>>()
-                .await
-                .map(|releases| {
-                    releases
-                        .into_iter()
-                        .find(|release| !release.draft && release.tag_name.ends_with("-mistralrs"))
-                })
-                .map_err(|e| e.to_string()),
+                .map_err(|e| e.to_string())
         }
     }
 
@@ -944,16 +864,8 @@ pub(crate) fn release_version() -> &'static str {
     VERSION.split_once('+').map_or(VERSION, |(base, _)| base)
 }
 
-fn release_version_tag(tag_name: &str, release_stream: ReleaseStream) -> String {
-    let version = tag_name.trim_start_matches('v');
-    if release_stream == ReleaseStream::Mistralrs {
-        version
-            .strip_suffix("-mistralrs")
-            .unwrap_or(version)
-            .to_string()
-    } else {
-        version.to_string()
-    }
+fn release_version_tag(tag_name: &str) -> String {
+    tag_name.trim_start_matches('v').to_string()
 }
 
 #[cfg(test)]
@@ -1045,7 +957,6 @@ mod tests {
     fn updater(
         current: PathBuf,
         latest_release_url: String,
-        release_stream: ReleaseStream,
         commands: FakeCommands,
         is_supervised: fn() -> bool,
     ) -> Updater<FakeCommands> {
@@ -1055,7 +966,6 @@ mod tests {
                 .map_or_else(String::new, |(base, _)| format!("{base}/compare")),
             current,
             latest_release_url,
-            release_stream,
             level: UpdateLevel::Major,
             commands,
             is_supervised,
@@ -1090,7 +1000,6 @@ mod tests {
         updater(
             installed_binary(dir, b"old binary"),
             format!("{}/releases/latest", server.uri()),
-            ReleaseStream::Normal,
             FakeCommands::clean(),
             is_supervised,
         )
@@ -1104,22 +1013,7 @@ mod tests {
         updater(
             installed_binary(repo, b"old binary"),
             String::new(),
-            ReleaseStream::Normal,
             commands,
-            is_supervised,
-        )
-    }
-
-    fn mistralrs_updater(
-        dir: &Path,
-        server: &MockServer,
-        is_supervised: fn() -> bool,
-    ) -> Updater<FakeCommands> {
-        updater(
-            installed_binary(dir, b"old binary"),
-            format!("{}/releases?per_page=30", server.uri()),
-            ReleaseStream::Mistralrs,
-            FakeCommands::clean(),
             is_supervised,
         )
     }
@@ -1139,7 +1033,7 @@ mod tests {
             .await;
     }
 
-    async fn serve_mistralrs_releases(server: &MockServer, releases: serde_json::Value) {
+    async fn serve_release_list(server: &MockServer, releases: serde_json::Value) {
         Mock::given(method("GET"))
             .and(path("/releases"))
             .and(header("user-agent", format!("llm-hub/{VERSION}").as_str()))
@@ -1229,115 +1123,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_mistralrs_stream_picks_the_newest_eligible_tag_and_asset() {
-        let server = MockServer::start().await;
-        serve_mistralrs_releases(
-            &server,
-            json!([
-                {
-                    "tag_name": "v998.0.0-mistralrs",
-                    "draft": false,
-                    "assets": [{
-                        "name": expected_asset_name(),
-                        "browser_download_url": format!("{}/download/asset", server.uri()),
-                    }],
-                },
-                {
-                    "tag_name": "v999.0.0-mistralrs",
-                    "draft": true,
-                    "assets": [],
-                },
-                {
-                    "tag_name": "v999.0.0",
-                    "draft": false,
-                    "assets": [],
-                },
-            ]),
-        )
-        .await;
-        serve_asset(
-            &server,
-            ResponseTemplate::new(200).set_body_bytes(b"mistralrs binary".to_vec()),
-        )
-        .await;
-        let dir = tempfile::tempdir().unwrap();
-        let updater = mistralrs_updater(dir.path(), &server, unsupervised);
-
-        let outcome = updater.self_update().await;
-
-        assert_eq!(outcome, Ok(UpdateOutcome::Applied));
-        assert_eq!(read(&updater.current), b"mistralrs binary");
-    }
-
-    #[tokio::test]
-    async fn a_mistralrs_stream_current_tag_is_already_up_to_date_after_suffix_removal() {
-        let server = MockServer::start().await;
-        serve_mistralrs_releases(
-            &server,
-            json!([{
-                "tag_name": format!("v{}-mistralrs", release_version()),
-                "draft": false,
-                "assets": [{
-                    "name": expected_asset_name(),
-                    "browser_download_url": format!("{}/download/asset", server.uri()),
-                }],
-            }]),
-        )
-        .await;
-        let dir = tempfile::tempdir().unwrap();
-        let updater = mistralrs_updater(dir.path(), &server, unsupervised);
-
-        let outcome = updater.self_update().await;
-
-        assert_eq!(outcome, Ok(UpdateOutcome::AlreadyUpToDate));
-        assert_eq!(read(&updater.current), b"old binary");
-    }
-
-    #[tokio::test]
-    async fn a_mistralrs_stream_with_no_eligible_release_waits() {
-        let server = MockServer::start().await;
-        serve_mistralrs_releases(
-            &server,
-            json!([
-                { "tag_name": "v999.0.0", "draft": false, "assets": [] },
-                { "tag_name": "v998.0.0-mistralrs", "draft": true, "assets": [] },
-            ]),
-        )
-        .await;
-        let dir = tempfile::tempdir().unwrap();
-        let updater = mistralrs_updater(dir.path(), &server, unsupervised);
-
-        let outcome = updater.self_update().await;
-
-        assert_eq!(outcome, Ok(UpdateOutcome::AlreadyUpToDate));
-        assert_eq!(read(&updater.current), b"old binary");
-    }
-
-    #[tokio::test]
-    async fn a_mistralrs_release_without_this_platform_asset_waits() {
-        let server = MockServer::start().await;
-        serve_mistralrs_releases(
-            &server,
-            json!([{
-                "tag_name": "v999.0.0-mistralrs",
-                "draft": false,
-                "assets": [{
-                    "name": "llm-hub-other-platform",
-                    "browser_download_url": format!("{}/download/asset", server.uri()),
-                }],
-            }]),
-        )
-        .await;
-        let dir = tempfile::tempdir().unwrap();
-        let updater = mistralrs_updater(dir.path(), &server, unsupervised);
-
-        let outcome = updater.self_update().await;
-
-        assert_eq!(outcome, Ok(UpdateOutcome::AlreadyUpToDate));
-        assert_eq!(read(&updater.current), b"old binary");
-    }
-
-    #[tokio::test]
     async fn a_failed_asset_download_is_an_error() {
         let server = MockServer::start().await;
         serve_release(&server, NEWER_TAG, &expected_asset_name()).await;
@@ -1383,7 +1168,7 @@ mod tests {
                 })
             })
             .collect();
-        serve_mistralrs_releases(server, json!(releases)).await;
+        serve_release_list(server, json!(releases)).await;
         for (name, _) in tags {
             Mock::given(method("GET"))
                 .and(path(format!("/download/{name}")))
@@ -1397,7 +1182,6 @@ mod tests {
         let mut updater = updater(
             installed_binary(dir, b"old binary"),
             format!("{}/releases?per_page=100", server.uri()),
-            ReleaseStream::Normal,
             FakeCommands::clean(),
             unsupervised,
         );
@@ -1424,7 +1208,7 @@ mod tests {
     async fn a_level_with_no_release_inside_it_keeps_the_running_version() {
         let (major, minor, _) = running_parts();
         let server = MockServer::start().await;
-        serve_mistralrs_releases(
+        serve_release_list(
             &server,
             json!([
                 {"tag_name": format!("v{}.0.0", major + 1), "draft": false, "assets": []},
@@ -1445,7 +1229,7 @@ mod tests {
     async fn a_draft_release_is_never_picked_by_a_level() {
         let (major, minor, patch) = running_parts();
         let server = MockServer::start().await;
-        serve_mistralrs_releases(
+        serve_release_list(
             &server,
             json!([{
                 "tag_name": format!("v{major}.{minor}.{}", patch + 1),
@@ -1465,9 +1249,6 @@ mod tests {
 
     #[test]
     fn a_patch_or_minor_level_lists_releases_and_major_reads_the_latest_one() {
-        if cfg!(feature = "mistralrs") {
-            return;
-        }
         for (level, url) in [
             (UpdateLevel::Major, "releases/latest"),
             (UpdateLevel::Minor, "releases?per_page=100"),
@@ -1795,15 +1576,6 @@ mod tests {
         assert_eq!(installed_head(&repo).as_deref(), Some(HEAD));
     }
 
-    #[test]
-    fn a_source_rebuild_keeps_the_mistralrs_feature_when_the_binary_has_it() {
-        assert_eq!(
-            cargo_build_args_for(true),
-            ["build", "--release", "--features", "mistralrs"]
-        );
-        assert_eq!(cargo_build_args_for(false), ["build", "--release"]);
-    }
-
     #[tokio::test]
     async fn a_source_install_built_from_head_is_already_up_to_date() {
         let dir = tempfile::tempdir().unwrap();
@@ -1896,13 +1668,7 @@ mod tests {
         std::fs::create_dir_all(&release).unwrap();
         let current = release.join(binary_name());
         std::fs::write(&current, b"old binary").unwrap();
-        let updater = updater(
-            current,
-            String::new(),
-            ReleaseStream::Normal,
-            FakeCommands::clean(),
-            unsupervised,
-        );
+        let updater = updater(current, String::new(), FakeCommands::clean(), unsupervised);
 
         let outcome = updater.self_update().await;
 
@@ -2012,35 +1778,19 @@ mod tests {
     }
 
     #[test]
-    fn the_system_updater_reads_the_selected_github_release_stream() {
+    fn the_system_updater_reads_the_latest_github_release() {
         let updater = Updater::system(PathBuf::from("/opt/llm-hub/llm-hub"), UpdateLevel::Major);
 
-        if cfg!(feature = "mistralrs") {
-            assert_eq!(updater.release_stream, ReleaseStream::Mistralrs);
-            assert_eq!(
-                updater.latest_release_url,
-                format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=30")
-            );
-        } else {
-            assert_eq!(updater.release_stream, ReleaseStream::Normal);
-            assert_eq!(
-                updater.latest_release_url,
-                format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
-            );
-        }
+        assert_eq!(
+            updater.latest_release_url,
+            format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
+        );
         assert_eq!(updater.current, PathBuf::from("/opt/llm-hub/llm-hub"));
     }
 
     #[test]
-    fn a_mistralrs_tag_drops_its_stream_suffix_for_version_comparison() {
-        assert_eq!(
-            release_version_tag("v1.2.3-mistralrs", ReleaseStream::Mistralrs),
-            "1.2.3"
-        );
-        assert_eq!(
-            release_version_tag("v1.2.3", ReleaseStream::Normal),
-            "1.2.3"
-        );
+    fn a_release_tag_drops_its_v_prefix_for_version_comparison() {
+        assert_eq!(release_version_tag("v1.2.3"), "1.2.3");
     }
 
     #[test]
