@@ -12,6 +12,7 @@ import { PriceHeader } from "../components/PriceHeader";
 import { Select } from "../components/Select";
 import { api } from "../lib/api";
 import { formatDate, formatDateTime, formatMs, formatNumber, formatTime, formatUsd } from "../lib/format";
+import { globMatches } from "../lib/glob";
 import { useLive } from "../lib/live";
 import { formatPrice, type PriceSort, sortByPrice } from "../lib/pricing";
 import { navigate, useRoute } from "../lib/router";
@@ -463,12 +464,6 @@ function isAllowed(row: SmartAutoEffectRow): boolean {
   return row.eligible || row.reason === "allowed_override";
 }
 
-/** True when a `*` glob matches the whole id, with `*` standing for any run of characters. */
-function globMatches(glob: string, id: string): boolean {
-  const pattern = glob.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
-  return new RegExp(`^${pattern}$`).test(id);
-}
-
 /** `saved` with one Results row flipped, or null when no global list edit can flip it.
  * An allowed row moves from the global allow to the global exclude, and an excluded row moves back. */
 function rulesWithResultToggled(saved: SmartAutoRules, row: SmartAutoEffectRow): SmartAutoRules | null {
@@ -741,7 +736,7 @@ function GlobList({ label, globs, disabled, onChange }: GlobListProps) {
  * The Smart Auto rules from `GET /api/smart-auto/rules`: global include and exclude globs, and one
  * row per profile. Edits stay in the draft until Save PUTs the whole document.
  */
-function SmartAutoRulesPanel({
+export function SmartAutoRulesPanel({
   profiles,
   prices,
 }: {

@@ -15,6 +15,32 @@
   color: var(--text);
 }
 
+.models-views {
+  margin-bottom: 12px;
+}
+
+.models-exclusions {
+  display: grid;
+  gap: 12px;
+}
+
+.models-exclusions .panel {
+  margin-top: 0;
+}
+
+.models-exclusions-toolbar {
+  margin-bottom: 12px;
+}
+
+.models-exclusions-scroll {
+  max-height: calc(100vh - 370px);
+  overflow-y: auto;
+}
+
+.models-exclusions td.mono {
+  overflow-wrap: anywhere;
+}
+
 .models-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 340px;

@@ -348,6 +348,7 @@ export function App() {
                 models={listedEntries}
                 profiles={meta?.profiles ?? []}
                 meta={meta}
+                prices={pricesById(modelEntries)}
                 onCopy={copy}
                 onSaved={loadAll}
                 onToast={toast}
