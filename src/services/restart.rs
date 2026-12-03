@@ -257,7 +257,8 @@ mod tests {
         assert!(started.elapsed() >= RESPONSE_FLUSH_DELAY);
     }
 
-    #[tokio::test]
+    // Paused time: the 300 ms flush delay and the wait below run on the virtual clock.
+    #[tokio::test(start_paused = true)]
     async fn a_failed_handover_keeps_serving_and_clears_the_request() {
         let requested: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
         let notify = Arc::new(Notify::new());
@@ -265,7 +266,7 @@ mod tests {
         flag_restart(requested, Arc::clone(&notify), async {
             Err("no successor".to_owned())
         });
-        let notified = tokio::time::timeout(Duration::from_millis(800), notify.notified()).await;
+        let notified = tokio::time::timeout(Duration::from_millis(400), notify.notified()).await;
 
         assert!(
             notified.is_err(),
