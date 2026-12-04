@@ -2,6 +2,8 @@
 //! an existing block or message, or one body field. It never changes the prompt text, the order
 //! of tools, system or messages, so the cached prefix stays the same.
 
+use std::fmt::Write;
+
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -22,8 +24,14 @@ pub enum CacheHint {
     Anthropic,
     /// Chat completions to a Copilot Claude model: `copilot_cache_control` on messages.
     CopilotChat,
+    /// Chat completions to Bedrock Claude: `cache_control` on content blocks.
+    BedrockChat,
     /// `OpenAI`-style body: a `prompt_cache_key` that routes the request to the same cache.
     PromptKey(String),
+    /// `OpenAI`-style body with no client key: a `prompt_cache_key` the hub derives from the caller's
+    /// session and the body's stream key (system prompt and tool names), so one conversation
+    /// stream always reaches the same cache.
+    StreamKey(Option<String>),
 }
 
 impl CacheHint {
@@ -32,7 +40,9 @@ impl CacheHint {
         match self {
             CacheHint::Anthropic => mark_anthropic(body),
             CacheHint::CopilotChat => mark_copilot_chat(body),
+            CacheHint::BedrockChat => mark_bedrock_chat(body),
             CacheHint::PromptKey(key) => set_prompt_key(body, key),
+            CacheHint::StreamKey(session) => set_stream_key(body, session.as_deref()),
         }
     }
 }
@@ -77,6 +87,40 @@ pub fn stream_slot(session: Option<&str>, stream: &str, slots: u64) -> u64 {
     let mut first = [0; 8];
     first.copy_from_slice(&digest[..8]);
     u64::from_be_bytes(first) % slots.max(1)
+}
+
+/// Sets `prompt_cache_key` to `hub-` and 32 hex characters of a SHA-256 over the session and the
+/// stream key. A body with no stream key (no system prompt and no tools) gets no key, because a
+/// key shared by unrelated prompts only spreads them over one cache shard.
+fn set_stream_key(body: &mut Value, session: Option<&str>) {
+    let unset = body
+        .as_object()
+        .is_some_and(|object| object.get(CACHE_KEY).is_none_or(Value::is_null));
+    if !unset {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(body) else {
+        return;
+    };
+    let Some(shape) = PromptShape::from_body(&bytes) else {
+        return;
+    };
+    let Some(stream) = shape
+        .stream_key
+        .filter(|_| shape.system_chars > 0 || shape.tool_count > 0)
+    else {
+        return;
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(session.unwrap_or_default().as_bytes());
+    hasher.update([0]);
+    hasher.update(stream.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    let hex = digest[..16].iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    });
+    set_prompt_key(body, &format!("hub-{hex}"));
 }
 
 fn set_prompt_key(body: &mut Value, key: &str) {
@@ -180,19 +224,36 @@ fn mark_copilot_chat(body: &mut Value) {
     if carried || messages.iter().any(|m| m.get(COPILOT_MARK).is_some()) {
         return;
     }
+    mark_chat_breakpoints(messages, |message| mark_block(message, COPILOT_MARK));
+}
+
+fn mark_bedrock_chat(body: &mut Value) {
+    if count_marks(body, ANTHROPIC_MARK) > 0 {
+        return;
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        mark_chat_breakpoints(messages, |message| {
+            message
+                .get_mut("content")
+                .is_some_and(|content| mark_content(content, ANTHROPIC_MARK))
+        });
+    }
+}
+
+fn mark_chat_breakpoints(messages: &mut [Value], mut mark_message: impl FnMut(&mut Value) -> bool) {
     let mut budget = MAX_BREAKPOINTS;
     if let Some(system) = messages.iter_mut().find(|m| {
         matches!(
             m.get("role").and_then(Value::as_str),
             Some("system" | "developer")
         )
-    }) && mark_block(system, COPILOT_MARK)
+    }) && mark_message(system)
     {
         budget -= 1;
     }
     let tail = messages.len().saturating_sub(TAIL_MESSAGES.min(budget));
     for message in &mut messages[tail..] {
-        mark_block(message, COPILOT_MARK);
+        mark_message(message);
     }
 }
 
@@ -352,6 +413,75 @@ mod tests {
     }
 
     #[test]
+    fn bedrock_chat_marks_system_and_tail_content() {
+        let system = "  Preserve\nπ and \"quotes\"  ";
+        let mut body = json!({"messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": "earlier"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "first part"},
+                {"type": "text", "text": "last part"}
+            ]}
+        ]});
+
+        CacheHint::BedrockChat.apply(&mut body);
+
+        assert_eq!(count_marks(&body, ANTHROPIC_MARK), 3);
+        assert_eq!(count_marks(&body, COPILOT_MARK), 0);
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "system", "content": [
+                    {"type": "text", "text": system, "cache_control": ephemeral()}
+                ]},
+                {"role": "user", "content": "earlier"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "answer", "cache_control": ephemeral()}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "first part"},
+                    {"type": "text", "text": "last part", "cache_control": ephemeral()}
+                ]}
+            ])
+        );
+    }
+
+    #[test]
+    fn bedrock_chat_keeps_caller_breakpoints_without_adding_any() {
+        let marked = json!({"type": "text", "text": "prefix", "cache_control": {
+            "type": "ephemeral", "ttl": "1h"
+        }});
+        for count in [1, MAX_BREAKPOINTS] {
+            let mut body = json!({"messages": [
+                {"role": "system", "content": vec![marked.clone(); count]},
+                {"role": "user", "content": "keep as a string"}
+            ]});
+            let before = body.clone();
+
+            CacheHint::BedrockChat.apply(&mut body);
+
+            assert_eq!(body, before);
+        }
+    }
+
+    #[test]
+    fn bedrock_chat_skips_empty_and_missing_content() {
+        for mut body in [
+            json!({"messages": [
+                {"role": "developer", "content": ""},
+                {"role": "assistant", "tool_calls": []},
+                {"role": "user", "content": [1]}
+            ]}),
+            json!({"model": "m"}),
+        ] {
+            let before = body.clone();
+            CacheHint::BedrockChat.apply(&mut body);
+            assert_eq!(body, before);
+        }
+    }
+
+    #[test]
     fn llama_hints_set_cache_prompt_and_a_stream_slot() {
         let body =
             br#"{"model":"m","system":"be terse","messages":[{"role":"user","content":"hi"}]}"#;
@@ -388,6 +518,51 @@ mod tests {
             stream_slot(Some("ses-main"), "main", 8),
             stream_slot(Some("ses-other"), "main", 8)
         );
+    }
+
+    fn azure_body(user: &str) -> Value {
+        json!({"model": "m", "messages": [
+            {"role": "system", "content": "You are a coding agent."},
+            {"role": "user", "content": user}
+        ]})
+    }
+
+    #[test]
+    fn stream_key_is_stable_per_stream_and_changes_with_session() {
+        let key = |session: Option<&str>, user: &str| {
+            let mut body = azure_body(user);
+            CacheHint::StreamKey(session.map(str::to_owned)).apply(&mut body);
+            body["prompt_cache_key"].as_str().map(str::to_owned)
+        };
+        let first = key(Some("s1"), "one").unwrap();
+        assert!(first.starts_with("hub-") && first.len() == 36);
+        assert_eq!(key(Some("s1"), "two"), Some(first.clone()));
+        assert_ne!(key(Some("s2"), "one"), Some(first.clone()));
+        assert_ne!(key(None, "one"), Some(first));
+    }
+
+    #[test]
+    fn stream_key_never_changes_the_prompt_or_a_client_key() {
+        let hint = CacheHint::StreamKey(None);
+        let mut body = azure_body("hi");
+        hint.apply(&mut body);
+        body.as_object_mut().unwrap().remove("prompt_cache_key");
+        assert_eq!(body, azure_body("hi"));
+        let mut own = azure_body("hi");
+        own["prompt_cache_key"] = json!("mine");
+        hint.apply(&mut own);
+        assert_eq!(own["prompt_cache_key"], "mine");
+    }
+
+    #[test]
+    fn stream_key_skips_a_body_with_no_stream_and_non_objects() {
+        let hint = CacheHint::StreamKey(Some("s".into()));
+        let mut bare = json!({"model": "m", "messages": [{"role": "user", "content": "x"}]});
+        hint.apply(&mut bare);
+        assert!(bare.get("prompt_cache_key").is_none());
+        let mut array = json!([]);
+        hint.apply(&mut array);
+        assert_eq!(array, json!([]));
     }
 
     #[test]
