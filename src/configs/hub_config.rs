@@ -352,6 +352,10 @@ impl HubConfig {
         Ok((config, profile_errors))
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one env var per profile knob, splitting it would scatter the parsing"
+    )]
     fn parse_profile(
         name: &str,
         vars: &HashMap<String, String>,
@@ -457,6 +461,16 @@ impl HubConfig {
                 &format!("{upper}_BUDGET_MONTHLY_USD"),
             )?,
             quota_cooldown,
+            bedrock_chat_cache: match get("BEDROCK_CHAT_CACHE").filter(|v| !v.is_empty()) {
+                None => None,
+                Some(v) if is_truthy(&v) => Some(true),
+                Some(v) if is_falsy(&v) => Some(false),
+                Some(v) => {
+                    return Err(format!(
+                        "LLM_HUB_{upper}_BEDROCK_CHAT_CACHE is not true/false: {v}"
+                    ));
+                }
+            },
         })
     }
 }
