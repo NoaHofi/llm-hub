@@ -102,15 +102,21 @@ impl HubModel {
         })
     }
 
-    /// The picker label the hub lists, with " (recommended)" on the hub's recommended entry.
+    /// The picker label: the hub's display name for a Smart Auto (`hub/smart-auto-*`) selector, and the full model id for
+    /// every other model, with " (recommended)" on the hub's recommended entry. Model ids are
+    /// unique, so a 1M variant never shares a label with its base model.
     #[must_use]
-    pub fn picker_label(&self) -> Option<String> {
-        let name = self.display_name.as_deref()?;
-        Some(if self.recommended {
+    pub fn picker_label(&self) -> String {
+        let name = self
+            .display_name
+            .as_deref()
+            .filter(|_| self.id.starts_with("hub/smart-auto-"))
+            .unwrap_or(&self.id);
+        if self.recommended {
             format!("{name} (recommended)")
         } else {
             name.to_string()
-        })
+        }
     }
 
     /// Whether the model takes image and PDF attachments.
@@ -197,16 +203,38 @@ mod tests {
         let models = HubModel::list_from(&payload);
 
         assert_eq!(
-            models[0].picker_label().as_deref(),
-            Some("Smart Auto (Balance) (recommended)")
+            models[0].picker_label(),
+            "Smart Auto (Balance) (recommended)"
         );
         assert!(!models[0].takes_attachments());
-        assert_eq!(
-            models[1].picker_label().as_deref(),
-            Some("claude-opus-5-5 · copilot · $4/$20")
-        );
+        assert_eq!(models[1].picker_label(), "copilot/claude-opus-5-5");
         assert!(models[1].takes_attachments());
         assert_eq!(models[1].price(), Some(&HubModelPrice::new(4.0, 20.0)));
+    }
+
+    #[test]
+    fn picker_label_is_the_full_id_except_for_smart_auto() {
+        let payload = json!({"data": [
+            {"id": "copilot/claude-opus-5-5", "display_name": "claude-opus-5-5 · copilot · $4/$20"},
+            {"id": "copilot/claude-opus-5-5[1m]", "display_name": "claude-opus-5-5 · copilot · $4/$20"},
+            {"id": "hub/smart-auto-long-balance", "display_name": "Smart Auto (Balance, 1M context)"},
+            {"id": "hub/other", "display_name": "Other"},
+        ]});
+
+        let labels: Vec<_> = HubModel::list_from(&payload)
+            .iter()
+            .map(HubModel::picker_label)
+            .collect();
+
+        assert_eq!(
+            labels,
+            [
+                "copilot/claude-opus-5-5",
+                "copilot/claude-opus-5-5[1m]",
+                "Smart Auto (Balance, 1M context)",
+                "hub/other",
+            ]
+        );
     }
 
     #[test]
