@@ -305,39 +305,67 @@ pub(crate) fn inline_text_documents(body: &mut Value) {
     }
 }
 
-fn inline_text_document_blocks(blocks: &mut [Value]) {
-    for block in blocks {
-        if block_type(block) == "tool_result"
+/// Stands in for a document with no text and no images: the API rejects an empty text block.
+const EMPTY_DOCUMENT_TEXT: &str = "(empty document)";
+
+fn inline_text_document_blocks(blocks: &mut Vec<Value>) {
+    for mut block in std::mem::take(blocks) {
+        if block_type(&block) == "tool_result"
             && let Some(inner) = block.get_mut("content").and_then(Value::as_array_mut)
         {
             inline_text_document_blocks(inner);
-        } else if let Some(text) = text_document(block) {
-            *block = json!({"type": "text", "text": text});
+            blocks.push(block);
+        } else if let Some(replacement) = text_document_blocks(&block) {
+            blocks.extend(replacement);
+        } else {
+            blocks.push(block);
         }
     }
 }
 
-/// The text of a `document` block with a `text` or `content` source, headed by its
-/// `title` and `context` when it has them. `None` for any other block.
-fn text_document(block: &Value) -> Option<String> {
+/// The blocks that replace a `document` block with a `text` or `content` source: one `text`
+/// block headed by its `title` and `context`, then the images of a `content` source. The
+/// document's `cache_control` moves to the last block. `None` for any other block.
+fn text_document_blocks(block: &Value) -> Option<Vec<Value>> {
     if block_type(block) != "document" {
         return None;
     }
     let source = block.get("source")?;
-    let body = match block_type(source) {
-        "text" => string_field(source, "data"),
+    let (body, images) = match block_type(source) {
+        "text" => (string_field(source, "data"), Vec::new()),
         "content" => match source.get("content") {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Array(blocks)) => join_text_blocks(blocks, "\n"),
-            _ => String::new(),
+            Some(Value::String(text)) => (text.clone(), Vec::new()),
+            Some(Value::Array(blocks)) => (
+                join_text_blocks(blocks, "\n"),
+                blocks
+                    .iter()
+                    .filter(|inner| block_type(inner) == "image")
+                    .cloned()
+                    .collect(),
+            ),
+            _ => (String::new(), Vec::new()),
         },
         _ => return None,
     };
-    let header = ["title", "context"]
+    let text = ["title", "context"]
         .into_iter()
         .filter_map(|key| block.get(key).and_then(Value::as_str))
-        .filter(|text| !text.is_empty());
-    Some(header.chain([body.as_str()]).collect::<Vec<_>>().join("\n\n"))
+        .chain([body.as_str()])
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let mut replacement = Vec::with_capacity(images.len() + 1);
+    if !text.is_empty() {
+        replacement.push(json!({"type": "text", "text": text}));
+    } else if images.is_empty() {
+        replacement.push(json!({"type": "text", "text": EMPTY_DOCUMENT_TEXT}));
+    }
+    replacement.extend(images);
+    if let (Some(cache_control), Some(last)) = (block.get("cache_control"), replacement.last_mut())
+    {
+        last["cache_control"] = cache_control.clone();
+    }
+    Some(replacement)
 }
 
 /// Custom tools carry an `input_schema`; server tools (`web_search_*`,
@@ -860,15 +888,38 @@ mod tests {
             json!({"type": "text", "text": "notes\n\nfrom disk\n\nhello"})
         );
         assert_eq!(content[1], json!({"type": "text", "text": "a\nb"}));
-        assert_eq!(content[2], json!({"type": "text", "text": "plain"}));
-        assert_eq!(content[3], json!({"type": "text", "text": ""}));
-        assert_eq!(content[4], pdf);
+        assert_eq!(content[2], json!({"type": "image"}));
+        assert_eq!(content[3], json!({"type": "text", "text": "plain"}));
         assert_eq!(
-            content[5]["content"][0],
+            content[4],
+            json!({"type": "text", "text": "(empty document)"})
+        );
+        assert_eq!(content[5], pdf);
+        assert_eq!(
+            content[6]["content"][0],
             json!({"type": "text", "text": "nested"})
         );
-        assert_eq!(content[6]["content"], "string result");
+        assert_eq!(content[7]["content"], "string result");
         assert_eq!(body["messages"][1]["content"], "plain string stays");
+    }
+
+    #[test]
+    fn inline_text_documents_moves_cache_control_to_the_last_replacement_block() {
+        let cache = json!({"type": "ephemeral"});
+        let mut body = json!({"messages": [{"role": "user", "content": [
+            {"type": "document", "cache_control": cache,
+             "source": {"type": "text", "data": "doc"}},
+            {"type": "document", "cache_control": cache, "source": {"type": "content", "content": [
+                {"type": "image", "source": {"type": "url", "url": "u"}}]}}
+        ]}]});
+        inline_text_documents(&mut body);
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {"type": "text", "text": "doc", "cache_control": cache},
+                {"type": "image", "source": {"type": "url", "url": "u"}, "cache_control": cache}
+            ])
+        );
     }
 
     #[test]
@@ -876,7 +927,8 @@ mod tests {
         let mut body = json!({"model": "p/m"});
         inline_text_documents(&mut body);
         assert_eq!(body, json!({"model": "p/m"}));
-        let mut no_source = json!({"messages": [{"role": "user", "content": [{"type": "document"}]}]});
+        let mut no_source =
+            json!({"messages": [{"role": "user", "content": [{"type": "document"}]}]});
         let before = no_source.clone();
         inline_text_documents(&mut no_source);
         assert_eq!(no_source, before);
